@@ -15,40 +15,60 @@ from src.data_processor import (
 
 def extract_handles_from_text(text: str) -> List[str]:
     """
-    Extracts YouTube handles or channel identifiers from natural text or URL lists.
-    Examples matched: '@mkbhd', 'youtube.com/@techburner', 'youtube.com/channel/UC...', 'techburner, warikoo'.
+    Extracts YouTube handles or channel identifiers from natural text, prompt queries,
+    or comma-separated lists of URLs / handles.
+    Examples matched:
+      - '@mkbhd'
+      - 'https://www.youtube.com/@techburner'
+      - 'https://youtube.com/channel/UCX6OQ3DkcsbYNE6H8uQQuVA'
+      - 'https://youtube.com/c/warikoo'
+      - 'techburner, warikoo, mkbhd'
     """
     if not text:
         return []
 
     found = []
 
-    # 1. Regex for handles with @
+    # 1. Regex for handles starting with @ (e.g., @mkbhd, @techburner)
     at_matches = re.findall(r"@[\w.-]+", text)
     for m in at_matches:
-        clean = m.strip(".,;:?!'\"()")
+        clean = m.strip(".,;:?!'\"()[]{}<>").strip()
         if len(clean) > 1 and clean not in found:
             found.append(clean)
 
-    # 2. Regex for youtube URLs
-    url_matches = re.findall(r"(?:https?://)?(?:www\.)?youtube\.com/(?:@|c/|user/|channel/)?([\w.-]+)", text)
+    # 2. Regex for YouTube URLs (e.g. youtube.com/@handle, youtube.com/channel/UC..., youtube.com/c/...)
+    url_matches = re.findall(
+        r"(?:https?://)?(?:www\.)?youtube\.com/(?:@|c/|user/|channel/)?([\w.-]+)",
+        text,
+        re.IGNORECASE
+    )
     for u in url_matches:
-        if u and u not in ["watch", "feed", "playlist", "shorts", "results"]:
-            fmt = f"@{u}" if not u.startswith("@") and not u.startswith("UC") else u
+        clean_u = u.strip(".,;:?!'\"()[]{}<>").strip()
+        if clean_u and clean_u.lower() not in ["watch", "feed", "playlist", "shorts", "results", "featured", "videos", "live"]:
+            # If channel ID starting with UC
+            if clean_u.startswith("UC") and len(clean_u) >= 20:
+                fmt = clean_u
+            else:
+                fmt = f"@{clean_u}" if not clean_u.startswith("@") else clean_u
             if fmt not in found:
                 found.append(fmt)
 
-    # 3. If no @ found, check if user entered comma-separated words
-    if not found and ("," in text or " and " in text or len(text.split()) <= 4):
-        parts = re.split(r"[,;]|\band\b", text)
-        for p in parts:
-            cand = p.strip()
-            if cand and not any(w in cand.lower() for w in ["best", "compare", "find", "suggest", "launch", "brand", "creator"]):
-                cand = cand.replace(" ", "")
-                if cand:
-                    fmt = f"@{cand}" if not cand.startswith("@") else cand
-                    if fmt not in found:
-                        found.append(fmt)
+    # 3. If no @ or URL was detected, parse comma-separated or space-separated candidates
+    if not found:
+        # Split on commas, semicolons, or "vs", "and", "or"
+        tokens = re.split(r"[,;]|\bvs\.?\b|\band\b|\bor\b", text, flags=re.IGNORECASE)
+        common_words = {
+            "best", "compare", "find", "suggest", "launch", "brand", "creator", "creators",
+            "between", "evaluate", "shortlist", "budget", "for", "with", "who", "is", "app",
+            "the", "in", "an", "youtube", "channel", "channels", "new", "top", "good"
+        }
+        for tok in tokens:
+            cleaned_tok = tok.strip(".,;:?!'\"()[]{}<>").strip()
+            # If single word token without space and not a common stopword
+            if cleaned_tok and " " not in cleaned_tok and cleaned_tok.lower() not in common_words and len(cleaned_tok) >= 3:
+                fmt = f"@{cleaned_tok}" if not cleaned_tok.startswith("@") else cleaned_tok
+                if fmt not in found:
+                    found.append(fmt)
 
     return found
 
@@ -78,7 +98,7 @@ def analyze_creators_batch(
             playlist_id = channel_info.get("uploads_playlist_id")
 
             if not playlist_id:
-                continue
+                raise ValueError(f"No uploads playlist found for '{handle}'.")
 
             # 2. Recent videos
             raw_videos = api_client.fetch_recent_videos(
@@ -153,24 +173,28 @@ def build_deterministic_advisory_report(
 ) -> str:
     """
     Generates a high-quality deterministic sponsorship advisory report when
-    the Gemini LLM is not configured or encounters an API error.
+    the Gemini LLM is not configured, encounters an API error, or hits rate limits.
     """
     valid = [c for c in creators_data if not c.get("error")]
     if not valid:
-        return "⚠️ Could not retrieve data for the requested channels. Please verify the YouTube handles and ensure your YouTube API Key is active."
+        error_details = []
+        for c in creators_data:
+            if c.get("error"):
+                error_details.append(f"- **{c.get('handle')}**: {c.get('error')}")
+        err_msg = "\n".join(error_details) if error_details else "No channels could be resolved."
+        return f"⚠️ **Could not retrieve data for the requested channels:**\n{err_msg}\n\nPlease check that your channel handles are spelled correctly and your YouTube API Key is active."
 
     # Rank creators by a composite score: eligibility score + median views scale factor
     def ranking_key(c):
         score = c.get("eligibility_score", 0)
         views = c.get("median_views", 0)
-        # Small boost for brand category match
         cat_boost = 15 if brand_category and brand_category.lower() in c.get("primary_category", "").lower() else 0
         return score * 1.5 + (views ** 0.35) * 10 + cat_boost
 
     ranked = sorted(valid, key=ranking_key, reverse=True)
 
     lines = []
-    lines.append(f"### 🎯 CreatorMatch AI Sponsorship & Ranking Analysis")
+    lines.append("### 🎯 CreatorMatch AI Sponsorship & Ranking Analysis")
     if brand_category:
         lines.append(f"**Target Brand Campaign Focus:** `{brand_category}`\n")
 
@@ -244,7 +268,17 @@ def run_gemini_sponsorship_advisory(
     creators_data: List[Dict[str, Any]],
     api_key: str
 ) -> Optional[str]:
-    """Calls Gemini LLM via google.genai modern SDK to generate executive strategic advice."""
+    """
+    Calls Gemini LLM via google.genai modern SDK to generate executive strategic advice.
+    Tries valid modern models in order: gemini-3.8-flash, gemini-2.0-flash, gemini-1.5-flash.
+    """
+    if not api_key:
+        return None
+
+    clean_key = str(api_key).strip().strip('"').strip("'")
+    if not clean_key:
+        return None
+
     system_instruction = (
         "You are CreatorMatch AI, a world-class YouTube Sponsorship Strategist and Creator Intelligence Advisor. "
         "Your role is to guide brand marketing managers, agencies, and founders in evaluating YouTubers for sponsorships, "
@@ -297,31 +331,42 @@ Please provide an authoritative executive response with:
 4. **Negotiation Tactical Advice**: 2-3 specific tactical tips for closing deals with these creators at optimal ROI.
 """
 
+    # Candidate models to try in descending order of capability
+    candidate_models = ["gemini-3.8-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+
     # Attempt 1: Modern google.genai SDK
     try:
         from google import genai
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=user_message,
-            config={"system_instruction": system_instruction}
-        )
-        if response and response.text:
-            return response.text
+        client = genai.Client(api_key=clean_key)
+        for model_name in candidate_models:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=user_message,
+                    config={"system_instruction": system_instruction}
+                )
+                if response and response.text:
+                    return response.text
+            except Exception:
+                continue
     except Exception:
         pass
 
     # Attempt 2: Legacy google.generativeai SDK fallback
     try:
         import google.generativeai as legacy_genai
-        legacy_genai.configure(api_key=api_key)
-        model = legacy_genai.GenerativeModel(
-            model_name="gemini-1.5-flash",
-            system_instruction=system_instruction
-        )
-        resp = model.generate_content(user_message)
-        if resp and resp.text:
-            return resp.text
+        legacy_genai.configure(api_key=clean_key)
+        for model_name in ["gemini-1.5-flash", "gemini-pro"]:
+            try:
+                model = legacy_genai.GenerativeModel(
+                    model_name=model_name,
+                    system_instruction=system_instruction
+                )
+                resp = model.generate_content(user_message)
+                if resp and resp.text:
+                    return resp.text
+            except Exception:
+                continue
     except Exception:
         pass
 
