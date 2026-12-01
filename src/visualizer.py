@@ -26,7 +26,7 @@ def create_schedule_heatmap(df: pd.DataFrame):
 
         fig = px.imshow(
             pivot,
-            labels=dict(x="Hour of Day (UTC)", y="Day of Week", color="Avg Views"),
+            labels=dict(x="Hour of Day (IST)", y="Day of Week", color="Avg Views"),
             x=[f"{int(h):02d}:00" for h in pivot.columns],
             y=pivot.index,
             color_continuous_scale="Blues",

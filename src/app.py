@@ -11,56 +11,34 @@ import pandas as pd
 # ---------------------------------------------------------
 CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parent
-for p in [str(PROJECT_ROOT), str(CURRENT_DIR)]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-try:
-    from src.api_client import YouTubeAPIClient, get_api_key, get_subtitles_breakdown
-    from src.data_processor import (
-        process_video_dataframe,
-        extract_keyword_performance,
-        detect_ad_categories,
-        evaluate_sponsorship_eligibility,
-        estimate_sponsorship_costs,
-        format_inr
-    )
-    from src.visualizer import (
-        create_schedule_heatmap,
-        create_keyword_chart,
-        create_views_trend_chart
-    )
-    from src.ai_advisor import (
-        extract_handles_from_text,
-        analyze_creators_batch,
-        generate_sponsorship_advice
-    )
-except ModuleNotFoundError:
-    from api_client import YouTubeAPIClient, get_api_key, get_subtitles_breakdown
-    from data_processor import (
-        process_video_dataframe,
-        extract_keyword_performance,
-        detect_ad_categories,
-        evaluate_sponsorship_eligibility,
-        estimate_sponsorship_costs,
-        format_inr
-    )
-    from visualizer import (
-        create_schedule_heatmap,
-        create_keyword_chart,
-        create_views_trend_chart
-    )
-    from ai_advisor import (
-        extract_handles_from_text,
-        analyze_creators_batch,
-        generate_sponsorship_advice
-    )
+from src.api_client import YouTubeAPIClient, get_api_key
+from src.data_processor import (
+    process_video_dataframe,
+    extract_keyword_performance,
+    detect_ad_categories,
+    evaluate_sponsorship_eligibility,
+    estimate_sponsorship_costs,
+    format_inr
+)
+from src.visualizer import (
+    create_schedule_heatmap,
+    create_keyword_chart,
+    create_views_trend_chart
+)
+from src.ai_advisor import (
+    extract_handles_from_text,
+    analyze_creators_batch,
+    generate_sponsorship_advice
+)
 
 
 # ---------------------------------------------------------
 # Helper: Format Compact Human-Readable Numbers
 # ---------------------------------------------------------
-def format_compact_number(num: int or float) -> str:
+def format_compact_number(num: int | float) -> str:
     """Formats large subscriber / view numbers into clean, human-readable strings like 21.50M or 5.93B."""
     if num is None:
         return "0"
@@ -74,29 +52,6 @@ def format_compact_number(num: int or float) -> str:
     elif num >= 1_000:
         return f"{int(num):,}"
     return str(int(num))
-
-
-# ---------------------------------------------------------
-# API Quota Optimization with Caching
-# ---------------------------------------------------------
-@st.cache_data(ttl=1800, show_spinner=False)
-def get_cached_channel_info(api_key: str, handle: str) -> dict:
-    client = YouTubeAPIClient(api_key=api_key)
-    return client.get_channel_info(handle)
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def get_cached_recent_videos(api_key: str, playlist_id: str, max_results: int) -> list:
-    client = YouTubeAPIClient(api_key=api_key)
-    return client.fetch_recent_videos(playlist_id, max_results=max_results)
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def get_cached_subtitles(video_ids_tuple: tuple, sample_size: int, fallback_snippets_json: str) -> str:
-    fallback_snippets = json.loads(fallback_snippets_json) if fallback_snippets_json else []
-    client = YouTubeAPIClient()
-    return client.fetch_subtitles(list(video_ids_tuple), sample_size=sample_size, fallback_snippets=fallback_snippets)
-
 
 try:
     st.set_page_config(
@@ -601,7 +556,7 @@ def run_app():
                     help="Supply a custom key if not setting it in .env"
                 )
 
-        for msg in st.session_state.chat_messages:
+        for msg_idx, msg in enumerate(st.session_state.chat_messages):
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
                 
@@ -632,7 +587,7 @@ def run_app():
                             </div>
                             """, unsafe_allow_html=True)
                             
-                            if st.button(f"⭐ Shortlist {c.get('handle')}", key=f"chat_sl_{c.get('handle')}_{idx}"):
+                            if st.button(f"⭐ Shortlist {c.get('handle')}", key=f"chat_sl_{msg_idx}_{idx}_{c.get('handle')}"):
                                 if not any(item.get("handle") == c.get("handle") for item in st.session_state.shortlist):
                                     st.session_state.shortlist.append(c)
                                     st.toast(f"Saved {c.get('title')} to campaign shortlist!", icon="⭐")
@@ -652,9 +607,9 @@ def run_app():
                 status_box = st.status("🔍 CreatorMatch AI analyzing campaign query...", expanded=True)
                 
                 try:
-                    extracted = extract_handles_from_text(active_prompt)
+                    extracted = extract_handles_from_text(active_prompt, allow_bare_list=False)
                     if manual_handles_input:
-                        manual_extracted = extract_handles_from_text(manual_handles_input)
+                        manual_extracted = extract_handles_from_text(manual_handles_input, allow_bare_list=True)
                         for m in manual_extracted:
                             if m not in extracted:
                                 extracted.append(m)
@@ -700,16 +655,21 @@ def run_app():
                             active_prompt,
                             target_category,
                             analyzed_creators,
-                            gemini_api_key=custom_gemini_key
+                            gemini_api_key=custom_gemini_key,
+                            user_persona=st.session_state.demo_role
                         )
 
                         status_box.update(label="✅ Analysis & Strategy Complete!", state="complete")
                         st.markdown(advisory_report)
 
+                        slim_creators = [
+                            {k: v for k, v in c.items() if k != "subtitles_sample"}
+                            for c in analyzed_creators
+                        ]
                         st.session_state.chat_messages.append({
                             "role": "assistant",
                             "content": advisory_report,
-                            "creators": analyzed_creators
+                            "creators": slim_creators
                         })
                         st.rerun()
 
@@ -797,7 +757,7 @@ def run_app():
                 api_client = YouTubeAPIClient()
 
                 with st.spinner("Fetching channel metadata & subscriber stats..."):
-                    channel_info = get_cached_channel_info(api_client.api_key, target_handle)
+                    channel_info = api_client.get_channel_info(target_handle)
 
                 st.markdown(f"### Channel: **{channel_info['title']}** (`{channel_info['custom_url']}`)")
 
@@ -819,8 +779,7 @@ def run_app():
                 m_col4.metric("Analyzing Recent Window", f"{analyzed_window} Videos", help="Number of recent uploads pulled for performance auditing.")
 
                 with st.spinner("Extracting and engineering video metrics..."):
-                    raw_videos = get_cached_recent_videos(
-                        api_client.api_key,
+                    raw_videos = api_client.fetch_recent_videos(
                         channel_info["uploads_playlist_id"],
                         max_results=max_videos
                     )
@@ -832,16 +791,13 @@ def run_app():
                     video_ids = [v["id"] for v in raw_videos if "id" in v]
                     
                     with st.spinner("Ingesting sampled video subtitles & spoken dialogue..."):
-                        sampled_subtitles = get_cached_subtitles(
-                            tuple(video_ids),
-                            sample_size=subtitle_sample,
-                            fallback_snippets_json=json.dumps(raw_videos[:subtitle_sample])
-                        )
-                        sub_breakdown = get_subtitles_breakdown(
+                        sub_bundle = api_client.fetch_subtitles_bundle(
                             video_ids,
                             sample_size=subtitle_sample,
                             fallback_snippets=raw_videos[:subtitle_sample]
                         )
+                        sampled_subtitles = sub_bundle["text"]
+                        sub_breakdown = sub_bundle["breakdown"]
 
                     ad_categories = detect_ad_categories(df, sampled_subtitles)
                     eligibility = evaluate_sponsorship_eligibility(df, channel_info, sampled_subtitles)
@@ -983,32 +939,32 @@ def run_app():
     elif st.session_state.active_page == "About Us":
         st.subheader("ℹ️ About CreatorMatch AI")
         st.markdown("""
-        **CreatorMatch AI** is an advanced YouTube sponsorship intelligence platform engineered for 
-        brands, performance marketing agencies, and creator economy strategists.
+**CreatorMatch AI** is an advanced YouTube sponsorship intelligence platform engineered for 
+brands, performance marketing agencies, and creator economy strategists.
 
-        ---
+---
 
-        ### 🔬 Our Methodology & Technology Stack
+### 🔬 Our Methodology & Technology Stack
 
-        1. **Official YouTube Data API v3 Ingestion**
-           - Eliminates untrusted web scraping by pulling verified public statistics directly from Google's official YouTube API.
-           - Gathers channel statistics, subscriber volume, recent uploads, exact view counts, like ratios, and comment counts.
+1. **Official YouTube Data API v3 Ingestion**
+   - Eliminates untrusted web scraping by pulling verified public statistics directly from Google's official YouTube API.
+   - Gathers channel statistics, subscriber volume, recent uploads, exact view counts, like ratios, and comment counts.
 
-        2. **Deep Transcript & Subtitle NLP**
-           - Powered by `youtube-transcript-api` to inspect genuine spoken dialogue across recent videos.
-           - Categorizes authentic product niche alignment (Tech, Fintech, EdTech, Fitness, Gaming, etc.) and guards against brand safety risks.
-           - Gracefully falls back to rich video titles and descriptions when creators disable closed captions.
+2. **Deep Transcript & Subtitle NLP**
+   - Powered by `youtube-transcript-api` to inspect genuine spoken dialogue across recent videos.
+   - Categorizes authentic product niche alignment (Tech, Fintech, EdTech, Fitness, Gaming, etc.) and guards against brand safety risks.
+   - Gracefully falls back to rich video titles and descriptions when creators disable closed captions.
 
-        3. **Indian Creator Economy (₹ INR) Pricing Engine**
-           - Calculates accurate Indian Rupee sponsorship ranges based on:
-             - **Median View Baselines:** Weighted at 70% median + 30% mean to prevent viral outlier distortion.
-             - **Category-Specific CPM Tiers:** Higher tiers for high-intent niches like Finance and Tech; calibrated tiers for Lifestyle and Entertainment.
-             - **Engagement Multipliers:** Adjusts rates up or down based on verified audience engagement depth.
-             - **Deliverable Architecture:** Provides clear ranges for standard 30–60s integrations, dedicated videos, and digital paid ad usage rights.
+3. **Indian Creator Economy (₹ INR) Pricing Engine**
+   - Calculates accurate Indian Rupee sponsorship ranges based on:
+     - **Median View Baselines:** Weighted at 70% median + 30% mean to prevent viral outlier distortion (with YouTube Shorts filtered out).
+     - **Category-Specific CPM Tiers:** Higher tiers for high-intent niches like Finance and Tech; calibrated tiers for Lifestyle and Entertainment.
+     - **Engagement Multipliers:** Adjusts rates up or down based on verified audience engagement depth.
+     - **Deliverable Architecture:** Provides clear ranges for standard 30–60s integrations, dedicated videos, and digital paid ad usage rights.
 
-        4. **AI Sponsorship Chat & Multi-Channel Ranking**
-           - Connects with Google Gemini LLMs to synthesize competitive creator rankings, pitch hooks, and budget optimization strategies.
-           - Built with automated fallbacks to ensure reliable executive intelligence even when external LLM endpoints are unavailable.
+4. **AI Sponsorship Chat & Multi-Channel Ranking**
+   - Connects with Google Gemini LLMs to synthesize competitive creator rankings, pitch hooks, and budget optimization strategies.
+   - Built with automated fallbacks to ensure reliable executive intelligence even when external LLM endpoints are unavailable.
         """)
 
     # =========================================================
@@ -1040,14 +996,14 @@ def run_app():
 
         with c_form_col2:
             st.markdown("""
-            #### 🏢 Agency Partnership Office
-            - **Platform:** CreatorMatch AI
-            - **Focus:** India & Global YouTube Creator Sponsorships
-            - **Email:** partnerships@creatormatch.ai
-            - **Turnaround:** Under 24 Business Hours
-            
-            ---
-            💡 *Need help setting up your own YouTube Data API or Gemini keys? Check the `.env.example` in the project root.*
+#### 🏢 Agency Partnership Office
+- **Platform:** CreatorMatch AI
+- **Focus:** India & Global YouTube Creator Sponsorships
+- **Email:** partnerships@creatormatch.ai
+- **Turnaround:** Under 24 Business Hours
+
+---
+💡 *Need help setting up your own YouTube Data API or Gemini keys? Check the `.env.example` in the project root.*
             """)
 
 

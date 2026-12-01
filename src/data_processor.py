@@ -2,7 +2,6 @@ import re
 from datetime import datetime, timezone
 from collections import Counter
 import pandas as pd
-import numpy as np
 
 STOPWORDS = {
     "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are", "aren't",
@@ -59,7 +58,7 @@ CATEGORY_KEYWORDS = {
     ],
     "Food, Cooking & Travel": [
         "food", "recipe", "cooking", "dish", "street food", "restaurant", "travel", "trip",
-        "tour", "hotel", "explore", "itinerary", "taste test", "review", "kitchen", "delicious",
+        "tour", "hotel", "explore", "itinerary", "taste test", "kitchen", "delicious",
         "biryani", "cafe", "resort", "backpacking", "flight", "budget travel"
     ],
     "Automobile & Mobility": [
@@ -70,8 +69,14 @@ CATEGORY_KEYWORDS = {
     "Entertainment & Pop Culture": [
         "movie", "trailer", "reaction", "roast", "cinema", "bollywood", "hollywood",
         "series", "netflix", "comedy", "sketch", "drama", "actor", "actress", "standup",
-        "funny", "scene", "teardown", "celebrity", "interview"
+        "funny", "scene", "teardown", "celebrity"
     ]
+}
+
+# Precompile regex patterns supporting both single words and multi-word phrases
+_COMPILED_CATEGORY_PATTERNS = {
+    cat: [(kw, re.compile(rf"\b{re.escape(kw)}\b")) for kw in kws]
+    for cat, kws in CATEGORY_KEYWORDS.items()
 }
 
 CPM_RANGES_INR = {
@@ -89,24 +94,26 @@ CPM_RANGES_INR = {
 
 
 def process_video_dataframe(raw_data: list) -> pd.DataFrame:
-    """Transforms raw API video dictionary into cleaned DataFrame with engineered metrics."""
+    """Transforms raw API video dictionary into cleaned DataFrame with IST schedule & engagement metrics."""
     df = pd.DataFrame(raw_data)
     if df.empty:
         return df
 
-    # Datetime conversions
-    df["published_at"] = pd.to_datetime(df["published_at"])
-    df["day_of_week"] = df["published_at"].dt.day_name()
-    df["hour_published"] = df["published_at"].dt.hour
+    # Convert UTC timestamps to IST (Asia/Kolkata) for Indian market schedule insights
+    df["published_at"] = pd.to_datetime(df["published_at"], utc=True)
+    ist_times = df["published_at"].dt.tz_convert("Asia/Kolkata")
+    df["day_of_week"] = ist_times.dt.day_name()
+    df["hour_published"] = ist_times.dt.hour
 
-    # Clean numeric metrics
-    for col in ["views", "likes", "comments"]:
+    for col in ["views", "likes", "comments", "duration_seconds"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
         else:
             df[col] = 0
 
-    # Engagement ratios
+    if "is_short" not in df.columns:
+        df["is_short"] = (df["duration_seconds"] > 0) & (df["duration_seconds"] <= 62)
+
     safe_views = df["views"].replace(0, 1)
     df["like_ratio (%)"] = (df["likes"] / safe_views * 100).round(2)
     df["comment_ratio (%)"] = (df["comments"] / safe_views * 100).round(2)
@@ -123,24 +130,18 @@ def extract_keyword_performance(df: pd.DataFrame, top_n: int = 10) -> pd.DataFra
     word_views = {}
     word_counts = Counter()
 
-    for _, row in df.iterrows():
-        title = str(row.get("title", "")).lower()
-        words = re.findall(r"\b[a-z0-9]+\b", title)
-        filtered_words = set(
+    for title, views in zip(df["title"].fillna(""), df["views"]):
+        words = re.findall(r"\b[a-z0-9]+\b", str(title).lower())
+        filtered_words = {
             w for w in words if w not in STOPWORDS and len(w) > 2 and not w.isdigit()
-        )
-
+        }
         for word in filtered_words:
             word_counts[word] += 1
-            if word not in word_views:
-                word_views[word] = []
-            word_views[word].append(row["views"])
+            word_views.setdefault(word, []).append(views)
 
-    channel_avg_views = df["views"].mean() if not df.empty else 0
-    keyword_stats = []
-
-    # If dataset has fewer videos, lower min frequency threshold
+    channel_avg_views = df["views"].mean()
     min_count = 2 if len(df) <= 30 else 3
+    keyword_stats = []
 
     for word, count in word_counts.items():
         if count >= min_count:
@@ -161,33 +162,26 @@ def extract_keyword_performance(df: pd.DataFrame, top_n: int = 10) -> pd.DataFra
 
 
 def detect_ad_categories(df: pd.DataFrame, subtitle_text: str = "") -> dict:
-    """
-    Identifies primary and secondary sponsorable product categories using
-    both video title keywords and sampled subtitle/transcript content.
-    """
-    combined_tokens = []
+    """Identifies sponsorable categories using regex phrase matching across titles & transcripts."""
+    titles_blob = " ".join(df["title"].astype(str).tolist()) if (not df.empty and "title" in df.columns) else ""
+    # Weight titles 2x relative to transcript text so primary topic signals stay sharp
+    combined_corpus = f"{titles_blob} {titles_blob} {subtitle_text}".lower()
 
-    if not df.empty and "title" in df.columns:
-        for t in df["title"]:
-            combined_tokens.extend(re.findall(r"\b[a-z0-9]+\b", str(t).lower()))
-
-    if subtitle_text:
-        combined_tokens.extend(re.findall(r"\b[a-z0-9]+\b", subtitle_text.lower()))
-
-    token_counts = Counter(combined_tokens)
     category_scores = {}
     matched_keywords_by_cat = {}
 
-    for cat, kws in CATEGORY_KEYWORDS.items():
+    for cat, patterns in _COMPILED_CATEGORY_PATTERNS.items():
         score = 0
         matched = []
-        for kw in kws:
-            count = token_counts.get(kw, 0)
-            if count > 0:
-                score += count * (2 if len(kw) > 4 else 1)
-                matched.append(f"{kw} ({count})")
+        for kw, pattern in patterns:
+            hits = len(pattern.findall(combined_corpus))
+            if hits > 0:
+                weight = 3 if " " in kw else (2 if len(kw) > 4 else 1)
+                score += hits * weight
+                matched.append((hits, f"{kw} ({hits})"))
         category_scores[cat] = score
-        matched_keywords_by_cat[cat] = matched[:5]
+        matched.sort(key=lambda x: x[0], reverse=True)
+        matched_keywords_by_cat[cat] = [m[1] for m in matched[:5]]
 
     sorted_cats = sorted(category_scores.items(), key=lambda x: x[1], reverse=True)
 
@@ -210,15 +204,21 @@ def detect_ad_categories(df: pd.DataFrame, subtitle_text: str = "") -> dict:
     }
 
 
+def _get_longform_subset(df: pd.DataFrame) -> pd.DataFrame:
+    """Returns long-form videos (>62s) if at least 5 exist; otherwise returns full df."""
+    if "is_short" in df.columns:
+        longform = df[~df["is_short"]]
+        if len(longform) >= 5:
+            return longform
+    return df
+
+
 def evaluate_sponsorship_eligibility(
     df: pd.DataFrame,
     channel_meta: dict,
     subtitle_text: str = ""
 ) -> dict:
-    """
-    Evaluates sponsorship readiness and assigns a "Worth It" score (0-100)
-    and categorical verdict (Eligible, Borderline, Not Recommended).
-    """
+    """Evaluates sponsorship readiness and assigns a 0-100 'Worth It' score."""
     if df.empty:
         return {
             "verdict": "Not Recommended",
@@ -233,29 +233,31 @@ def evaluate_sponsorship_eligibility(
             "days_since_last_upload": 999
         }
 
+    eval_df = _get_longform_subset(df)
     total_score = 0
     reasons = []
 
-    # 1. View Volume and Consistency
-    median_views = int(df["views"].median())
-    avg_views = int(df["views"].mean())
+    if len(eval_df) < len(df):
+        shorts_count = len(df) - len(eval_df)
+        reasons.append(f"Filtered out {shorts_count} YouTube Shorts to benchmark true long-form sponsorship reach.")
+
+    median_views = int(eval_df["views"].median())
+    avg_views = int(eval_df["views"].mean())
     consistency_ratio = round(median_views / max(avg_views, 1), 2)
 
-    # Consistency points (max 25)
     if consistency_ratio >= 0.55:
         total_score += 25
         reasons.append(f"High viewership stability (median/average ratio: {consistency_ratio:.2f}) indicates an authentic, reliable core audience.")
     elif consistency_ratio >= 0.35:
         total_score += 18
-        reasons.append(f"Moderate viewership consistency ({consistency_ratio:.2f}). Channel has steady baseline traffic with occasional viral spikes.")
+        reasons.append(f"Moderate viewership consistency ({consistency_ratio:.2f}). Steady baseline traffic with occasional viral spikes.")
     else:
         total_score += 8
-        reasons.append(f"Low consistency ratio ({consistency_ratio:.2f}) indicates performance is heavily skewed by a few viral hits rather than steady reach.")
+        reasons.append(f"Low consistency ratio ({consistency_ratio:.2f}) indicates reach is heavily skewed by a few viral hits.")
 
-    # 2. View Volume Baseline (max 25)
     if median_views >= 100000:
         total_score += 25
-        reasons.append(f"Substantial scale: Median recent views of {median_views:,} assure broad reach for major brand campaigns.")
+        reasons.append(f"Substantial scale: Median long-form views of {median_views:,} assure broad campaign reach.")
     elif median_views >= 25000:
         total_score += 20
         reasons.append(f"Healthy mid-tier reach: {median_views:,} median views per video, optimal for target ROI.")
@@ -264,15 +266,14 @@ def evaluate_sponsorship_eligibility(
         reasons.append(f"Growing niche reach: {median_views:,} median views, suitable for targeted micro/nano sponsorship.")
     else:
         total_score += 7
-        reasons.append(f"Early-stage viewership ({median_views:,} median views). Best suited for barter/affiliate deals rather than flat sponsorships.")
+        reasons.append(f"Early-stage viewership ({median_views:,} median views). Best suited for barter/affiliate deals.")
 
-    # 3. Engagement Health (max 25)
-    avg_like_ratio = round(df["like_ratio (%)"].mean(), 2)
-    avg_comment_ratio = round(df["comment_ratio (%)"].mean(), 2)
+    avg_like_ratio = round(eval_df["like_ratio (%)"].mean(), 2)
+    avg_comment_ratio = round(eval_df["comment_ratio (%)"].mean(), 2)
 
     if avg_like_ratio >= 4.0 and avg_comment_ratio >= 0.2:
         total_score += 25
-        reasons.append(f"Exceptional engagement: {avg_like_ratio}% like ratio and {avg_comment_ratio}% comment ratio reflect a deeply devoted community.")
+        reasons.append(f"Exceptional engagement: {avg_like_ratio}% like ratio and {avg_comment_ratio}% comment ratio.")
     elif avg_like_ratio >= 2.0 or avg_comment_ratio >= 0.1:
         total_score += 18
         reasons.append(f"Standard healthy engagement: {avg_like_ratio}% likes and {avg_comment_ratio}% comments.")
@@ -280,15 +281,9 @@ def evaluate_sponsorship_eligibility(
         total_score += 8
         reasons.append(f"Subdued audience interaction: {avg_like_ratio}% likes, {avg_comment_ratio}% comments.")
 
-    # 4. Upload Recency & Activity (max 15)
     most_recent = df["published_at"].max()
     now = datetime.now(timezone.utc)
-    if pd.notnull(most_recent):
-        if most_recent.tzinfo is None:
-            most_recent = most_recent.replace(tzinfo=timezone.utc)
-        days_since_last = max(0, (now - most_recent).days)
-    else:
-        days_since_last = 90
+    days_since_last = max(0, (now - most_recent).days) if pd.notnull(most_recent) else 90
 
     if days_since_last <= 14:
         total_score += 15
@@ -300,10 +295,8 @@ def evaluate_sponsorship_eligibility(
         total_score += 5
         reasons.append(f"Slow cadence: Last video was published {days_since_last} days ago.")
     else:
-        total_score += 0
         reasons.append(f"Warning: Channel inactive for {days_since_last} days; recent momentum may be waning.")
 
-    # 5. Content Breadth & Subtitle Readiness (max 10)
     if subtitle_text and len(subtitle_text.split()) > 100:
         total_score += 10
         reasons.append("Rich spoken dialogue and clear topic focus detected in video transcripts.")
@@ -313,14 +306,11 @@ def evaluate_sponsorship_eligibility(
     total_score = min(100, max(10, total_score))
 
     if total_score >= 70:
-        verdict = "Eligible (Worth Pitching)"
-        badge_color = "green"
+        verdict, badge_color = "Eligible (Worth Pitching)", "green"
     elif total_score >= 48:
-        verdict = "Borderline"
-        badge_color = "gold"
+        verdict, badge_color = "Borderline", "gold"
     else:
-        verdict = "Not Recommended"
-        badge_color = "red"
+        verdict, badge_color = "Not Recommended", "red"
 
     return {
         "verdict": verdict,
@@ -344,7 +334,6 @@ def format_inr(amount: float) -> str:
     elif amt >= 100000:
         return f"₹{amt / 100000:.2f} Lakh"
     else:
-        # Standard Indian comma grouping
         s = str(amt)
         if len(s) <= 3:
             return f"₹{s}"
@@ -365,10 +354,7 @@ def estimate_sponsorship_costs(
     primary_category: str = "General",
     eligibility_score: int = 70
 ) -> dict:
-    """
-    Estimates approximate sponsorship pricing in Indian Rupees (₹ INR) based on
-    median/average views, category CPM tier, and engagement multiplier.
-    """
+    """Estimates sponsorship pricing in ₹ INR using long-form median views & niche CPMs."""
     if df.empty:
         return {
             "integrated_shoutout_range": ("₹0", "₹0"),
@@ -379,19 +365,15 @@ def estimate_sponsorship_costs(
             "disclaimer": "Insufficient data to estimate market rates."
         }
 
-    median_views = float(df["views"].median())
-    avg_views = float(df["views"].mean())
+    eval_df = _get_longform_subset(df)
+    median_views = float(eval_df["views"].median())
+    avg_views = float(eval_df["views"].mean())
     subs = float(channel_meta.get("subscriber_count", 0))
 
-    # Weight towards median (70%) to neutralize viral lottery videos
-    effective_views = (0.70 * median_views) + (0.30 * avg_views)
-    effective_views = max(1000.0, effective_views)
-
-    # Niche CPM bracket in INR
+    effective_views = max(1000.0, (0.70 * median_views) + (0.30 * avg_views))
     cpm_min, cpm_max = CPM_RANGES_INR.get(primary_category, CPM_RANGES_INR["General"])
 
-    # Engagement multiplier
-    avg_like_ratio = float(df["like_ratio (%)"].mean())
+    avg_like_ratio = float(eval_df["like_ratio (%)"].mean())
     if avg_like_ratio >= 5.0:
         multiplier = 1.15
     elif avg_like_ratio >= 3.0:
@@ -401,13 +383,11 @@ def estimate_sponsorship_costs(
     else:
         multiplier = 1.00
 
-    # Eligibility bonus / discount
     if eligibility_score >= 80:
         multiplier *= 1.10
     elif eligibility_score < 45:
         multiplier *= 0.80
 
-    # Subscriber minimum baseline floor
     if subs >= 2000000:
         min_floor = 150000
     elif subs >= 500000:
@@ -419,22 +399,18 @@ def estimate_sponsorship_costs(
     else:
         min_floor = 3000
 
-    # 1. Standard Integrated Shoutout (30s - 60s integration)
     raw_min = (effective_views / 1000.0) * cpm_min * multiplier
     raw_max = (effective_views / 1000.0) * cpm_max * multiplier
 
     shoutout_min = max(min_floor, int(round(raw_min, -3)))
     shoutout_max = max(int(shoutout_min * 1.35), int(round(raw_max, -3)))
 
-    # 2. Dedicated Video (Entire 8-15 min video devoted to product)
     dedicated_min = int(round(shoutout_min * 2.6, -3))
     dedicated_max = int(round(shoutout_max * 3.6, -3))
 
-    # 3. Usage Rights & Paid Whitelisting (30 to 90 Days digital ad usage)
     usage_min = int(round(shoutout_min * 0.35, -3))
     usage_max = int(round(shoutout_max * 0.50, -3))
 
-    # 4. Performance Milestone recommendation
     milestone_bonus = f"₹{int(cpm_min * 0.40)} per 1,000 views exceeding {int(median_views * 1.5):,} views"
 
     return {
@@ -447,5 +423,5 @@ def estimate_sponsorship_costs(
         "cpm_bracket_inr": (cpm_min, cpm_max),
         "effective_views": int(effective_views),
         "performance_bonus_benchmark": milestone_bonus,
-        "disclaimer": "AI-estimated market benchmarks based on Indian creator economy CPMs, median view consistency, and category demand."
+        "disclaimer": "AI-estimated market benchmarks based on Indian creator economy CPMs, long-form median view consistency, and category demand."
     }
