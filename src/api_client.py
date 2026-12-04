@@ -1,427 +1,464 @@
+import hashlib
+import os
 import re
-from datetime import datetime, timezone
-from collections import Counter
-import pandas as pd
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Optional
+from urllib.parse import urlparse
 
-STOPWORDS = {
-    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are", "aren't",
-    "as", "at", "be", "because", "been", "before", "being", "below", "between", "both", "but", "by",
-    "can't", "cannot", "could", "couldn't", "did", "didn't", "do", "does", "doesn't", "doing", "don't",
-    "down", "during", "each", "few", "for", "from", "further", "had", "hadn't", "has", "hasn't", "have",
-    "haven't", "having", "he", "he'd", "he'll", "he's", "her", "here", "here's", "hers", "herself",
-    "him", "himself", "his", "how", "how's", "i", "i'd", "i'll", "i'm", "i've", "if", "in", "into",
-    "is", "isn't", "it", "it's", "its", "itself", "let's", "me", "more", "most", "mustn't", "my",
-    "myself", "no", "nor", "not", "of", "off", "on", "once", "only", "or", "other", "ought", "our",
-    "ours", "ourselves", "out", "over", "own", "same", "shan't", "she", "she'd", "she'll", "she's",
-    "should", "shouldn't", "so", "some", "such", "than", "that", "that's", "the", "their", "theirs",
-    "them", "themselves", "then", "there", "there's", "these", "they", "they'd", "they'll", "they're",
-    "they've", "this", "those", "through", "to", "too", "under", "until", "up", "very", "was",
-    "wasn't", "we", "we'd", "we'll", "we're", "we've", "were", "weren't", "what", "what's", "whatever",
-    "when", "when's", "where", "where's", "which", "while", "who", "who's", "whom", "why", "why's",
-    "with", "won't", "would", "wouldn't", "you", "you'd", "you'll", "you're", "you've", "your",
-    "yours", "yourself", "yourselves", "vs", "full", "video", "shorts", "official", "part", "episode"
-}
+from dotenv import load_dotenv
+from googleapiclient.discovery import build
 
-CATEGORY_KEYWORDS = {
-    "Tech & Gadgets": [
-        "tech", "gadget", "smartphone", "phone", "unboxing", "review", "laptop", "pc",
-        "camera", "hardware", "ai", "coding", "developer", "software", "app", "saas",
-        "apple", "android", "macbook", "ipad", "iphone", "samsung", "gpu", "cpu", "specs",
-        "technology", "setup", "audio", "headphones", "smartwatch", "processor"
-    ],
-    "Fintech, UPI & Investing": [
-        "finance", "money", "stock", "stocks", "crypto", "bitcoin", "mutual fund", "trading",
-        "invest", "investing", "investment", "ipo", "demat", "zerodha", "groww", "upi",
-        "credit card", "bank", "banking", "tax", "taxes", "loan", "real estate", "savings",
-        "wealth", "insurance", "salary", "fd", "sip", "portfolio", "returns"
-    ],
-    "EdTech & Career": [
-        "course", "learn", "learning", "tutorial", "college", "exam", "study", "syllabus",
-        "interview", "job", "jobs", "resume", "career", "education", "python", "skills",
-        "upskill", "degree", "placement", "prep", "roadmap", "student", "masterclass",
-        "certification", "books", "notes", "jee", "neet", "upsc"
-    ],
-    "Health, Fitness & Nutrition": [
-        "fitness", "gym", "workout", "exercise", "diet", "protein", "weight loss", "fat loss",
-        "muscle", "health", "supplement", "supplements", "wellness", "skincare", "nutrition",
-        "yoga", "cardio", "bodybuilding", "posture", "healthy", "transformation", "meal"
-    ],
-    "Gaming & Esports": [
-        "gaming", "game", "games", "gameplay", "stream", "gamer", "ps5", "xbox", "nintendo",
-        "pc build", "gta", "minecraft", "bgmi", "pubg", "valorant", "cod", "esports",
-        "walkthrough", "twitch", "live stream", "multiplayer", "fps", "mods"
-    ],
-    "Lifestyle, Fashion & Grooming": [
-        "fashion", "outfit", "outfits", "style", "clothing", "haul", "grooming", "haircut",
-        "perfume", "daily vlog", "vlog", "vlogs", "routine", "home", "decor", "shopping",
-        "aesthetic", "grwm", "skincare routine", "wardrobe", "menswear", "makeup"
-    ],
-    "Food, Cooking & Travel": [
-        "food", "recipe", "cooking", "dish", "street food", "restaurant", "travel", "trip",
-        "tour", "hotel", "explore", "itinerary", "taste test", "kitchen", "delicious",
-        "biryani", "cafe", "resort", "backpacking", "flight", "budget travel"
-    ],
-    "Automobile & Mobility": [
-        "car", "cars", "ev", "bike", "motorcycle", "electric vehicle", "suv", "drive",
-        "ride", "mileage", "engine", "speed", "automotive", "tata", "mahindra", "maruti",
-        "hyundai", "scooter", "royal enfield", "test drive"
-    ],
-    "Entertainment & Pop Culture": [
-        "movie", "trailer", "reaction", "roast", "cinema", "bollywood", "hollywood",
-        "series", "netflix", "comedy", "sketch", "drama", "actor", "actress", "standup",
-        "funny", "scene", "teardown", "celebrity"
-    ]
-}
+load_dotenv()
 
-# Precompile regex patterns supporting both single words and multi-word phrases
-_COMPILED_CATEGORY_PATTERNS = {
-    cat: [(kw, re.compile(rf"\b{re.escape(kw)}\b")) for kw in kws]
-    for cat, kws in CATEGORY_KEYWORDS.items()
-}
+_CACHE_TTL_SECONDS = 1800
+_CACHE_MAX_ENTRIES = 256
+_CACHE_LOCK = threading.RLock()
+_MEM_CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
 
-CPM_RANGES_INR = {
-    "Fintech, UPI & Investing": (650, 1300),
-    "Tech & Gadgets": (450, 900),
-    "EdTech & Career": (400, 800),
-    "Automobile & Mobility": (350, 750),
-    "Health, Fitness & Nutrition": (300, 700),
-    "Lifestyle, Fashion & Grooming": (250, 600),
-    "Food, Cooking & Travel": (220, 520),
-    "Gaming & Esports": (200, 480),
-    "Entertainment & Pop Culture": (180, 420),
-    "General": (200, 450)
-}
+_ISO_DURATION_RE = re.compile(
+    r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
+)
 
 
-def process_video_dataframe(raw_data: list) -> pd.DataFrame:
-    """Transforms raw API video dictionary into cleaned DataFrame with IST schedule & engagement metrics."""
-    df = pd.DataFrame(raw_data)
-    if df.empty:
-        return df
+def _cache_get(key: tuple[Any, ...]) -> Optional[Any]:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = _MEM_CACHE.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if now >= expires_at:
+            _MEM_CACHE.pop(key, None)
+            return None
+        return value
 
-    # Convert UTC timestamps to IST (Asia/Kolkata) for Indian market schedule insights
-    df["published_at"] = pd.to_datetime(df["published_at"], utc=True)
-    ist_times = df["published_at"].dt.tz_convert("Asia/Kolkata")
-    df["day_of_week"] = ist_times.dt.day_name()
-    df["hour_published"] = ist_times.dt.hour
 
-    for col in ["views", "likes", "comments", "duration_seconds"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+def _cache_set(key: tuple[Any, ...], value: Any, ttl: int = _CACHE_TTL_SECONDS) -> None:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if len(_MEM_CACHE) >= _CACHE_MAX_ENTRIES:
+            expired = [k for k, (exp, _) in _MEM_CACHE.items() if now >= exp]
+            for k in expired:
+                _MEM_CACHE.pop(k, None)
+            if len(_MEM_CACHE) >= _CACHE_MAX_ENTRIES:
+                oldest_key = min(_MEM_CACHE.items(), key=lambda item: item[1][0])[0]
+                _MEM_CACHE.pop(oldest_key, None)
+        _MEM_CACHE[key] = (now + ttl, value)
+
+
+def get_api_key(key_name: str, passed_key: Optional[str] = None) -> str:
+    """Retrieve API key from argument, environment variable, or Streamlit secrets."""
+    if passed_key and str(passed_key).strip():
+        return str(passed_key).strip().strip('"').strip("'")
+
+    val = os.getenv(key_name)
+    if not val:
+        try:
+            import streamlit as st
+            val = st.secrets.get(key_name)
+        except Exception:
+            val = None
+
+    if val:
+        val = str(val).strip().strip('"').strip("'")
+    return val or ""
+
+
+def parse_iso8601_duration(duration: str) -> int:
+    """Parses a YouTube ISO-8601 duration string (e.g. 'PT1M30S') into total seconds."""
+    if not duration or not isinstance(duration, str):
+        return 0
+    match = _ISO_DURATION_RE.match(duration.strip())
+    if not match:
+        return 0
+    days = int(match.group("days") or 0)
+    hours = int(match.group("hours") or 0)
+    minutes = int(match.group("minutes") or 0)
+    seconds = int(match.group("seconds") or 0)
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _fetch_single_transcript(
+    idx: int,
+    video_id: str,
+    meta: dict,
+    has_transcript_lib: bool,
+) -> tuple[int, str, dict]:
+    """Fetches a single video's transcript with graceful title/description fallback."""
+    title = meta.get("title") or f"Video {idx}"
+    description = meta.get("description") or ""
+    transcript_text = None
+    captured = False
+
+    if has_transcript_lib:
+        try:
+            from youtube_transcript_api import YouTubeTranscriptApi
+
+            try:
+                ytt = YouTubeTranscriptApi()
+                raw = ytt.fetch(video_id, languages=("en", "hi", "en-US", "en-GB"))
+            except (TypeError, AttributeError):
+                raw = YouTubeTranscriptApi.get_transcript(
+                    video_id, languages=["en", "hi", "en-US", "en-GB"]
+                )
+
+            chunks = []
+            for entry in raw:
+                if isinstance(entry, dict):
+                    chunks.append(entry.get("text", ""))
+                elif hasattr(entry, "text"):
+                    chunks.append(getattr(entry, "text", ""))
+                else:
+                    chunks.append(str(entry))
+            joined = " ".join(chunks).strip()
+            if joined:
+                transcript_text = joined
+                captured = True
+        except Exception:
+            transcript_text = None
+            captured = False
+
+    if not transcript_text:
+        source_label = "Title & Description Fallback"
+        source_type = "Metadata Fallback"
+        d_short = description[:400] if description else ""
+        t_label = meta.get("title") or f"Video {video_id}"
+        transcript_text = f"Title: {t_label}. Summary: {d_short}" if d_short else f"Title: {t_label}"
+    else:
+        source_label = "Captions"
+        source_type = "Subtitles Captured"
+
+    words = transcript_text.split()
+    if len(words) > 350:
+        transcript_text = " ".join(words[:350]) + "..."
+
+    segment = f"[Video {idx}: '{title}' ({source_label})]\n{transcript_text}"
+    source_entry = {"id": video_id, "title": title, "type": source_type}
+    return idx, segment, source_entry
+
+
+def fetch_subtitles_bundle(
+    video_ids: list[str],
+    sample_size: int = 10,
+    fallback_snippets: Optional[list[dict]] = None,
+) -> dict:
+    """
+    Fetches sampled captions and returns both unified transcript text and breakdown stats
+    in a single pass, falling back gracefully to titles/descriptions when captions are unavailable.
+    """
+    if not video_ids:
+        return {
+            "text": "No video IDs provided for transcript extraction.",
+            "breakdown": {
+                "total_sampled": 0,
+                "captions_captured": 0,
+                "fallbacks_used": 0,
+                "sources": [],
+            },
+        }
+
+    targets = video_ids[:sample_size]
+    cache_key = ("subtitles_bundle", tuple(targets))
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    fallback_map = {
+        snip["id"]: {
+            "title": snip.get("title", ""),
+            "description": snip.get("description", ""),
+        }
+        for snip in (fallback_snippets or [])
+        if isinstance(snip, dict) and snip.get("id")
+    }
+
+    try:
+        import youtube_transcript_api  # noqa: F401
+        has_transcript_lib = True
+    except ImportError:
+        has_transcript_lib = False
+
+    results: list[Optional[tuple[int, str, dict]]] = [None] * len(targets)
+    worker_count = min(4, len(targets)) if has_transcript_lib and len(targets) > 1 else 1
+
+    if worker_count > 1:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(
+                    _fetch_single_transcript,
+                    idx,
+                    v_id,
+                    fallback_map.get(v_id, {}),
+                    has_transcript_lib,
+                )
+                for idx, v_id in enumerate(targets, 1)
+            ]
+            for pos, future in enumerate(futures):
+                results[pos] = future.result()
+    else:
+        for pos, v_id in enumerate(targets):
+            results[pos] = _fetch_single_transcript(
+                pos + 1, v_id, fallback_map.get(v_id, {}), has_transcript_lib
+            )
+
+    segments = []
+    sources = []
+    caption_count = 0
+    fallback_count = 0
+
+    for item in results:
+        if not item:
+            continue
+        _, segment, source_entry = item
+        segments.append(segment)
+        sources.append(source_entry)
+        if source_entry["type"] == "Subtitles Captured":
+            caption_count += 1
         else:
-            df[col] = 0
+            fallback_count += 1
 
-    if "is_short" not in df.columns:
-        df["is_short"] = (df["duration_seconds"] > 0) & (df["duration_seconds"] <= 62)
-
-    safe_views = df["views"].replace(0, 1)
-    df["like_ratio (%)"] = (df["likes"] / safe_views * 100).round(2)
-    df["comment_ratio (%)"] = (df["comments"] / safe_views * 100).round(2)
-    df["engagement_ratio (%)"] = ((df["likes"] + df["comments"]) / safe_views * 100).round(2)
-
-    return df
-
-
-def extract_keyword_performance(df: pd.DataFrame, top_n: int = 10) -> pd.DataFrame:
-    """Mines titles for keywords and calculates mean views for each keyword."""
-    if df.empty:
-        return pd.DataFrame(columns=["keyword", "frequency", "avg_views", "performance_vs_avg (%)"])
-
-    word_views = {}
-    word_counts = Counter()
-
-    for title, views in zip(df["title"].fillna(""), df["views"]):
-        words = re.findall(r"\b[a-z0-9]+\b", str(title).lower())
-        filtered_words = {
-            w for w in words if w not in STOPWORDS and len(w) > 2 and not w.isdigit()
-        }
-        for word in filtered_words:
-            word_counts[word] += 1
-            word_views.setdefault(word, []).append(views)
-
-    channel_avg_views = df["views"].mean()
-    min_count = 2 if len(df) <= 30 else 3
-    keyword_stats = []
-
-    for word, count in word_counts.items():
-        if count >= min_count:
-            views_list = word_views[word]
-            avg_views = sum(views_list) / len(views_list)
-            perf = ((avg_views - channel_avg_views) / channel_avg_views * 100) if channel_avg_views > 0 else 0
-            keyword_stats.append({
-                "keyword": word,
-                "frequency": count,
-                "avg_views": round(avg_views, 2),
-                "performance_vs_avg (%)": round(perf, 2)
-            })
-
-    result_df = pd.DataFrame(keyword_stats)
-    if not result_df.empty:
-        return result_df.sort_values(by="avg_views", ascending=False).head(top_n)
-    return pd.DataFrame(columns=["keyword", "frequency", "avg_views", "performance_vs_avg (%)"])
-
-
-def detect_ad_categories(df: pd.DataFrame, subtitle_text: str = "") -> dict:
-    """Identifies sponsorable categories using regex phrase matching across titles & transcripts."""
-    titles_blob = " ".join(df["title"].astype(str).tolist()) if (not df.empty and "title" in df.columns) else ""
-    # Weight titles 2x relative to transcript text so primary topic signals stay sharp
-    combined_corpus = f"{titles_blob} {titles_blob} {subtitle_text}".lower()
-
-    category_scores = {}
-    matched_keywords_by_cat = {}
-
-    for cat, patterns in _COMPILED_CATEGORY_PATTERNS.items():
-        score = 0
-        matched = []
-        for kw, pattern in patterns:
-            hits = len(pattern.findall(combined_corpus))
-            if hits > 0:
-                weight = 3 if " " in kw else (2 if len(kw) > 4 else 1)
-                score += hits * weight
-                matched.append((hits, f"{kw} ({hits})"))
-        category_scores[cat] = score
-        matched.sort(key=lambda x: x[0], reverse=True)
-        matched_keywords_by_cat[cat] = [m[1] for m in matched[:5]]
-
-    sorted_cats = sorted(category_scores.items(), key=lambda x: x[1], reverse=True)
-
-    top_cat = sorted_cats[0][0] if sorted_cats and sorted_cats[0][1] > 0 else "General / Entertainment"
-    sec_cat = sorted_cats[1][0] if len(sorted_cats) > 1 and sorted_cats[1][1] > 0 else "Lifestyle & General"
-
-    return {
-        "primary_category": top_cat,
-        "secondary_category": sec_cat,
-        "primary_score": sorted_cats[0][1] if sorted_cats else 0,
-        "secondary_score": sorted_cats[1][1] if len(sorted_cats) > 1 else 0,
-        "top_categories": [
-            {
-                "category": c,
-                "score": s,
-                "keywords": matched_keywords_by_cat.get(c, [])
-            }
-            for c, s in sorted_cats[:4] if s > 0
-        ]
+    bundle = {
+        "text": "\n\n".join(segments),
+        "breakdown": {
+            "total_sampled": len(targets),
+            "captions_captured": caption_count,
+            "fallbacks_used": fallback_count,
+            "sources": sources,
+        },
     }
+    _cache_set(cache_key, bundle)
+    return bundle
 
 
-def _get_longform_subset(df: pd.DataFrame) -> pd.DataFrame:
-    """Returns long-form videos (>62s) if at least 5 exist; otherwise returns full df."""
-    if "is_short" in df.columns:
-        longform = df[~df["is_short"]]
-        if len(longform) >= 5:
-            return longform
-    return df
+def fetch_sampled_subtitles(
+    video_ids: list[str],
+    sample_size: int = 10,
+    fallback_snippets: Optional[list[dict]] = None,
+) -> str:
+    """Returns unified sampled transcript/subtitle text for up to sample_size videos."""
+    return fetch_subtitles_bundle(video_ids, sample_size, fallback_snippets)["text"]
 
 
-def evaluate_sponsorship_eligibility(
-    df: pd.DataFrame,
-    channel_meta: dict,
-    subtitle_text: str = ""
+def get_subtitles_breakdown(
+    video_ids: list[str],
+    sample_size: int = 10,
+    fallback_snippets: Optional[list[dict]] = None,
 ) -> dict:
-    """Evaluates sponsorship readiness and assigns a 0-100 'Worth It' score."""
-    if df.empty:
-        return {
-            "verdict": "Not Recommended",
-            "score": 20,
-            "badge_color": "red",
-            "reasons": ["No public video uploads found to analyze."],
-            "consistency_ratio": 0.0,
-            "median_views": 0,
-            "avg_views": 0,
-            "avg_like_ratio": 0.0,
-            "avg_comment_ratio": 0.0,
-            "days_since_last_upload": 999
+    """Returns detailed statistics and status for sampled subtitles."""
+    return fetch_subtitles_bundle(video_ids, sample_size, fallback_snippets)["breakdown"]
+
+
+def _extract_channel_identifier(raw_input: str) -> tuple[Optional[str], str]:
+    """
+    Parses a YouTube handle, URL, or channel ID into `(channel_id_or_none, handle_tag)`.
+    """
+    text = (raw_input or "").strip()
+    if not text:
+        return None, ""
+
+    if "youtube.com" in text.lower() or "youtu.be" in text.lower():
+        if not text.startswith(("http://", "https://")):
+            text = f"https://{text}"
+        parsed = urlparse(text)
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if segments:
+            first = segments[0]
+            if first == "channel" and len(segments) > 1:
+                return segments[1], segments[1]
+            if first in {"c", "user"} and len(segments) > 1:
+                return None, segments[1].lstrip("@")
+            if first.startswith("UC") and len(first) >= 20:
+                return first, first
+            return None, first.lstrip("@")
+
+    cleaned = text.strip("/")
+    if cleaned.startswith("UC") and len(cleaned) >= 20 and " " not in cleaned:
+        return cleaned, cleaned
+    return None, cleaned.lstrip("@").strip()
+
+
+class YouTubeAPIClient:
+    """Thread-safe client for interacting with YouTube Data API v3."""
+
+    def __init__(self, api_key: Optional[str] = None):
+        self.api_key = get_api_key("YOUTUBE_API_KEY", api_key)
+        if not self.api_key:
+            raise ValueError(
+                "YouTube API Key not found. Please set YOUTUBE_API_KEY in your .env or st.secrets."
+            )
+        self._key_fingerprint = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:12]
+        self._local = threading.local()
+        # Initialize the client on the constructing thread to validate setup early.
+        _ = self.youtube
+
+    @property
+    def youtube(self):
+        """Returns a thread-local YouTube Data API service (httplib2 is not thread-safe)."""
+        svc = getattr(self._local, "youtube", None)
+        if svc is None:
+            svc = build("youtube", "v3", developerKey=self.api_key)
+            self._local.youtube = svc
+        return svc
+
+    def get_channel_info(self, handle: str) -> dict:
+        """
+        Resolves a handle, custom URL, or channel ID to channel details and uploads playlist ID.
+        Supports inputs like '@mkbhd', 'mkbhd', 'https://youtube.com/@mkbhd', or 'UC...'.
+        """
+        cache_key = ("channel_info", self._key_fingerprint, (handle or "").strip().lower())
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+        channel_id, handle_tag = _extract_channel_identifier(handle)
+        svc = self.youtube
+        item = None
+
+        # Strategy 1: Direct Channel ID (UC...)
+        if channel_id:
+            res = svc.channels().list(
+                part="snippet,contentDetails,statistics",
+                id=channel_id,
+            ).execute()
+            if res.get("items"):
+                item = res["items"][0]
+
+        # Strategy 2: Modern @handle lookup
+        if not item and handle_tag:
+            try:
+                res = svc.channels().list(
+                    part="snippet,contentDetails,statistics",
+                    forHandle=handle_tag,
+                ).execute()
+                if res.get("items"):
+                    item = res["items"][0]
+            except Exception:
+                item = None
+
+        # Strategy 3: Legacy username lookup
+        if not item and handle_tag:
+            try:
+                res = svc.channels().list(
+                    part="snippet,contentDetails,statistics",
+                    forUsername=handle_tag,
+                ).execute()
+                if res.get("items"):
+                    item = res["items"][0]
+            except Exception:
+                item = None
+
+        # Strategy 4: Search API fallback
+        if not item and handle_tag:
+            search_res = svc.search().list(
+                part="snippet",
+                q=handle_tag,
+                type="channel",
+                maxResults=1,
+            ).execute()
+            if search_res.get("items"):
+                found_id = search_res["items"][0]["snippet"]["channelId"]
+                res = svc.channels().list(
+                    part="snippet,contentDetails,statistics",
+                    id=found_id,
+                ).execute()
+                if res.get("items"):
+                    item = res["items"][0]
+
+        if not item:
+            raise ValueError(
+                f"Could not find YouTube channel for '{handle}'. Please verify the handle or URL."
+            )
+
+        snippet = item.get("snippet", {})
+        stats = item.get("statistics", {})
+        content_details = item.get("contentDetails", {})
+        related = content_details.get("relatedPlaylists", {})
+
+        channel_info = {
+            "channel_id": item["id"],
+            "title": snippet.get("title", ""),
+            "description": snippet.get("description", ""),
+            "custom_url": snippet.get("customUrl", f"@{handle_tag}"),
+            "thumbnail_url": snippet.get("thumbnails", {}).get("medium", {}).get("url", ""),
+            "uploads_playlist_id": related.get("uploads", ""),
+            "total_videos": int(stats.get("videoCount", 0)),
+            "subscriber_count": int(stats.get("subscriberCount", 0)),
+            "view_count": int(stats.get("viewCount", 0)),
         }
+        _cache_set(cache_key, channel_info)
+        return channel_info
 
-    eval_df = _get_longform_subset(df)
-    total_score = 0
-    reasons = []
+    def fetch_recent_videos(self, playlist_id: str, max_results: int = 500) -> list[dict]:
+        """Fetches up to max_results videos in batches of 50 with duration metadata for Shorts filtering."""
+        cache_key = ("recent_videos", self._key_fingerprint, playlist_id, int(max_results))
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
 
-    if len(eval_df) < len(df):
-        shorts_count = len(df) - len(eval_df)
-        reasons.append(f"Filtered out {shorts_count} YouTube Shorts to benchmark true long-form sponsorship reach.")
+        svc = self.youtube
+        video_ids = []
+        next_page_token = None
 
-    median_views = int(eval_df["views"].median())
-    avg_views = int(eval_df["views"].mean())
-    consistency_ratio = round(median_views / max(avg_views, 1), 2)
+        while len(video_ids) < max_results:
+            fetch_count = min(50, max_results - len(video_ids))
+            response = svc.playlistItems().list(
+                part="contentDetails",
+                playlistId=playlist_id,
+                maxResults=fetch_count,
+                pageToken=next_page_token,
+            ).execute()
+            for item in response.get("items", []):
+                v_id = item.get("contentDetails", {}).get("videoId")
+                if v_id:
+                    video_ids.append(v_id)
+            next_page_token = response.get("nextPageToken")
+            if not next_page_token:
+                break
 
-    if consistency_ratio >= 0.55:
-        total_score += 25
-        reasons.append(f"High viewership stability (median/average ratio: {consistency_ratio:.2f}) indicates an authentic, reliable core audience.")
-    elif consistency_ratio >= 0.35:
-        total_score += 18
-        reasons.append(f"Moderate viewership consistency ({consistency_ratio:.2f}). Steady baseline traffic with occasional viral spikes.")
-    else:
-        total_score += 8
-        reasons.append(f"Low consistency ratio ({consistency_ratio:.2f}) indicates reach is heavily skewed by a few viral hits.")
+        video_data = []
+        for i in range(0, len(video_ids), 50):
+            batch_ids = video_ids[i : i + 50]
+            response = svc.videos().list(
+                part="snippet,contentDetails,statistics",
+                id=",".join(batch_ids),
+            ).execute()
 
-    if median_views >= 100000:
-        total_score += 25
-        reasons.append(f"Substantial scale: Median long-form views of {median_views:,} assure broad campaign reach.")
-    elif median_views >= 25000:
-        total_score += 20
-        reasons.append(f"Healthy mid-tier reach: {median_views:,} median views per video, optimal for target ROI.")
-    elif median_views >= 5000:
-        total_score += 15
-        reasons.append(f"Growing niche reach: {median_views:,} median views, suitable for targeted micro/nano sponsorship.")
-    else:
-        total_score += 7
-        reasons.append(f"Early-stage viewership ({median_views:,} median views). Best suited for barter/affiliate deals.")
+            for item in response.get("items", []):
+                snippet = item.get("snippet", {})
+                stats = item.get("statistics", {})
+                content_details = item.get("contentDetails", {})
+                duration_seconds = parse_iso8601_duration(content_details.get("duration", ""))
+                video_data.append({
+                    "id": item["id"],
+                    "title": snippet.get("title", ""),
+                    "description": snippet.get("description", ""),
+                    "published_at": snippet.get("publishedAt", ""),
+                    "views": int(stats.get("viewCount", 0)),
+                    "likes": int(stats.get("likeCount", 0)),
+                    "comments": int(stats.get("commentCount", 0)),
+                    "duration_seconds": duration_seconds,
+                    "is_short": 0 < duration_seconds <= 62,
+                })
 
-    avg_like_ratio = round(eval_df["like_ratio (%)"].mean(), 2)
-    avg_comment_ratio = round(eval_df["comment_ratio (%)"].mean(), 2)
+        _cache_set(cache_key, video_data)
+        return video_data
 
-    if avg_like_ratio >= 4.0 and avg_comment_ratio >= 0.2:
-        total_score += 25
-        reasons.append(f"Exceptional engagement: {avg_like_ratio}% like ratio and {avg_comment_ratio}% comment ratio.")
-    elif avg_like_ratio >= 2.0 or avg_comment_ratio >= 0.1:
-        total_score += 18
-        reasons.append(f"Standard healthy engagement: {avg_like_ratio}% likes and {avg_comment_ratio}% comments.")
-    else:
-        total_score += 8
-        reasons.append(f"Subdued audience interaction: {avg_like_ratio}% likes, {avg_comment_ratio}% comments.")
+    def fetch_subtitles_bundle(
+        self,
+        video_ids: list[str],
+        sample_size: int = 10,
+        fallback_snippets: Optional[list[dict]] = None,
+    ) -> dict:
+        """Returns sampled subtitles text and capture breakdown in a single pass."""
+        return fetch_subtitles_bundle(video_ids, sample_size, fallback_snippets)
 
-    most_recent = df["published_at"].max()
-    now = datetime.now(timezone.utc)
-    days_since_last = max(0, (now - most_recent).days) if pd.notnull(most_recent) else 90
-
-    if days_since_last <= 14:
-        total_score += 15
-        reasons.append(f"Actively publishing (last upload was {days_since_last} days ago).")
-    elif days_since_last <= 35:
-        total_score += 10
-        reasons.append(f"Steady upload cadence (last upload was {days_since_last} days ago).")
-    elif days_since_last <= 60:
-        total_score += 5
-        reasons.append(f"Slow cadence: Last video was published {days_since_last} days ago.")
-    else:
-        reasons.append(f"Warning: Channel inactive for {days_since_last} days; recent momentum may be waning.")
-
-    if subtitle_text and len(subtitle_text.split()) > 100:
-        total_score += 10
-        reasons.append("Rich spoken dialogue and clear topic focus detected in video transcripts.")
-    else:
-        total_score += 5
-
-    total_score = min(100, max(10, total_score))
-
-    if total_score >= 70:
-        verdict, badge_color = "Eligible (Worth Pitching)", "green"
-    elif total_score >= 48:
-        verdict, badge_color = "Borderline", "gold"
-    else:
-        verdict, badge_color = "Not Recommended", "red"
-
-    return {
-        "verdict": verdict,
-        "score": total_score,
-        "badge_color": badge_color,
-        "reasons": reasons,
-        "consistency_ratio": consistency_ratio,
-        "median_views": median_views,
-        "avg_views": avg_views,
-        "avg_like_ratio": avg_like_ratio,
-        "avg_comment_ratio": avg_comment_ratio,
-        "days_since_last_upload": days_since_last
-    }
-
-
-def format_inr(amount: float) -> str:
-    """Formats a number into clean Indian Rupee (INR) representation with Lakhs/Crores."""
-    amt = int(round(amount))
-    if amt >= 10000000:
-        return f"₹{amt / 10000000:.2f} Cr"
-    elif amt >= 100000:
-        return f"₹{amt / 100000:.2f} Lakh"
-    else:
-        s = str(amt)
-        if len(s) <= 3:
-            return f"₹{s}"
-        last3 = s[-3:]
-        rest = s[:-3]
-        groups = []
-        while len(rest) > 2:
-            groups.insert(0, rest[-2:])
-            rest = rest[:-2]
-        if rest:
-            groups.insert(0, rest)
-        return f"₹{','.join(groups)},{last3}"
-
-
-def estimate_sponsorship_costs(
-    df: pd.DataFrame,
-    channel_meta: dict,
-    primary_category: str = "General",
-    eligibility_score: int = 70
-) -> dict:
-    """Estimates sponsorship pricing in ₹ INR using long-form median views & niche CPMs."""
-    if df.empty:
-        return {
-            "integrated_shoutout_range": ("₹0", "₹0"),
-            "dedicated_video_range": ("₹0", "₹0"),
-            "usage_rights_range": ("₹0", "₹0"),
-            "effective_views": 0,
-            "cpm_bracket_inr": (0, 0),
-            "disclaimer": "Insufficient data to estimate market rates."
-        }
-
-    eval_df = _get_longform_subset(df)
-    median_views = float(eval_df["views"].median())
-    avg_views = float(eval_df["views"].mean())
-    subs = float(channel_meta.get("subscriber_count", 0))
-
-    effective_views = max(1000.0, (0.70 * median_views) + (0.30 * avg_views))
-    cpm_min, cpm_max = CPM_RANGES_INR.get(primary_category, CPM_RANGES_INR["General"])
-
-    avg_like_ratio = float(eval_df["like_ratio (%)"].mean())
-    if avg_like_ratio >= 5.0:
-        multiplier = 1.15
-    elif avg_like_ratio >= 3.0:
-        multiplier = 1.05
-    elif avg_like_ratio < 1.5:
-        multiplier = 0.85
-    else:
-        multiplier = 1.00
-
-    if eligibility_score >= 80:
-        multiplier *= 1.10
-    elif eligibility_score < 45:
-        multiplier *= 0.80
-
-    if subs >= 2000000:
-        min_floor = 150000
-    elif subs >= 500000:
-        min_floor = 60000
-    elif subs >= 100000:
-        min_floor = 25000
-    elif subs >= 25000:
-        min_floor = 8000
-    else:
-        min_floor = 3000
-
-    raw_min = (effective_views / 1000.0) * cpm_min * multiplier
-    raw_max = (effective_views / 1000.0) * cpm_max * multiplier
-
-    shoutout_min = max(min_floor, int(round(raw_min, -3)))
-    shoutout_max = max(int(shoutout_min * 1.35), int(round(raw_max, -3)))
-
-    dedicated_min = int(round(shoutout_min * 2.6, -3))
-    dedicated_max = int(round(shoutout_max * 3.6, -3))
-
-    usage_min = int(round(shoutout_min * 0.35, -3))
-    usage_max = int(round(shoutout_max * 0.50, -3))
-
-    milestone_bonus = f"₹{int(cpm_min * 0.40)} per 1,000 views exceeding {int(median_views * 1.5):,} views"
-
-    return {
-        "integrated_shoutout_raw": (shoutout_min, shoutout_max),
-        "integrated_shoutout_range": (format_inr(shoutout_min), format_inr(shoutout_max)),
-        "dedicated_video_raw": (dedicated_min, dedicated_max),
-        "dedicated_video_range": (format_inr(dedicated_min), format_inr(dedicated_max)),
-        "usage_rights_raw": (usage_min, usage_max),
-        "usage_rights_range": (format_inr(usage_min), format_inr(usage_max)),
-        "cpm_bracket_inr": (cpm_min, cpm_max),
-        "effective_views": int(effective_views),
-        "performance_bonus_benchmark": milestone_bonus,
-        "disclaimer": "AI-estimated market benchmarks based on Indian creator economy CPMs, long-form median view consistency, and category demand."
-    }
+    def fetch_subtitles(
+        self,
+        video_ids: list[str],
+        sample_size: int = 10,
+        fallback_snippets: Optional[list[dict]] = None,
+    ) -> str:
+        """Helper delegating to fetch_sampled_subtitles."""
+        return fetch_sampled_subtitles(video_ids, sample_size, fallback_snippets)
